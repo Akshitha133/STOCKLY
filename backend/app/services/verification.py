@@ -5,16 +5,26 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import struct
-from typing import Dict, List, Optional, Tuple
-from uuid import uuid4
+from typing import Dict, Iterator, List, Optional, Tuple
 import zlib
 
 from fastapi import HTTPException, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.config import get_settings
 from app.models.entities import Branch, VerificationDocument, WorkspaceBusiness
+from app.services.storage import (
+    LocalStorageBackend,
+    StorageBackend,
+    StorageError,
+    StorageObjectNotFoundError,
+    build_verification_object_key,
+    get_storage_backend,
+)
 
 UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads" / "verification"
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
@@ -303,6 +313,8 @@ def analyze_and_store_document(
     normalized_png_base64: Optional[str],
     challenge_code_expected: Optional[str],
     challenge_code_confirmed: bool,
+    storage_backend: Optional[StorageBackend] = None,
+    uploaded_keys_tracker: Optional[List[str]] = None,
 ) -> VerificationDocument:
     raw = _decode_base64_payload(file_base64)
     magic = _detect_magic_format(raw)
@@ -459,12 +471,39 @@ def analyze_and_store_document(
 
     is_suspicious = bool(flags) or (ai_passed is False)
 
-    # Save file safely on disk
-    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
-    ext = magic if magic != "jpeg" else "jpg"
-    safe_filename = f"{uuid4().hex}.{ext}"
-    dest_path = UPLOAD_ROOT / safe_filename
-    dest_path.write_bytes(raw)
+    # Save file safely via configured storage backend (local, Supabase S3, or Cloudflare R2)
+    settings = get_settings()
+    backend = storage_backend or get_storage_backend(settings_override=settings)
+    key_prefix = settings.resolve_object_key_prefix(backend.backend_name)
+    object_key = build_verification_object_key(
+        business_id=business.id,
+        branch_id=branch.id if branch else None,
+        doc_type=doc_type,
+        extension=magic,
+        key_prefix=key_prefix,
+    )
+    mime_clean = mime_type.lower()[:80]
+    try:
+        stored = backend.put_bytes(
+            object_key,
+            raw,
+            content_type=mime_clean,
+            metadata={"doc_type": doc_type, "business_id": str(business.id)},
+        )
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document storage service temporarily unavailable",
+        ) from exc
+
+    if uploaded_keys_tracker is not None:
+        uploaded_keys_tracker.append(stored.key)
+
+    compat_storage_path = (
+        str((backend.root_dir / stored.key).resolve())
+        if isinstance(backend, LocalStorageBackend)
+        else stored.key
+    )
 
     doc = VerificationDocument(
         business_id=business.id,
@@ -472,9 +511,11 @@ def analyze_and_store_document(
         uploaded_by_user_id=uploaded_by_user_id,
         doc_type=doc_type,
         file_name=file_name[:250],
-        mime_type=mime_type.lower()[:80],
+        mime_type=mime_clean,
         file_size_bytes=len(raw),
-        storage_path=str(dest_path),
+        storage_backend=stored.backend,
+        storage_key=stored.key,
+        storage_path=compat_storage_path,
         sha256_hash=sha256_hash,
         phash_hex=phash_hex,
         ahash_hex=ahash_hex,
@@ -495,6 +536,83 @@ def analyze_and_store_document(
     db.add(doc)
     db.flush()
     return doc
+
+
+def _sanitize_download_filename(file_name: str) -> str:
+    cleaned = re.sub(r'[^a-zA-Z0-9._-]+', "_", file_name or "document").strip("._")
+    return (cleaned or "document")[:120]
+
+
+def open_verification_document_stream(
+    doc: VerificationDocument,
+    *,
+    storage_backend: Optional[StorageBackend] = None,
+) -> Iterator[bytes]:
+    """Open a byte stream for a VerificationDocument from its authoritative backend."""
+    backend_name = (doc.storage_backend or "local").strip().lower()
+    try:
+        backend = storage_backend or get_storage_backend(backend_name=backend_name)
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document storage service temporarily unavailable",
+        ) from exc
+
+    key = doc.storage_key
+    if key:
+        try:
+            return backend.open_stream(key)
+        except StorageObjectNotFoundError as exc:
+            # Backward-compatibility fallback for pre-migration local rows when storage_path still exists
+            if backend_name == "local" and doc.storage_path:
+                legacy_path = Path(doc.storage_path)
+                if legacy_path.is_file():
+                    def _legacy_iter() -> Iterator[bytes]:
+                        with legacy_path.open("rb") as fh:
+                            while chunk := fh.read(64 * 1024):
+                                yield chunk
+
+                    return _legacy_iter()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document file unavailable",
+            ) from exc
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Document storage service temporarily unavailable",
+            ) from exc
+
+    if backend_name == "local" and doc.storage_path:
+        legacy_path = Path(doc.storage_path)
+        if legacy_path.is_file():
+            def _legacy_only_iter() -> Iterator[bytes]:
+                with legacy_path.open("rb") as fh:
+                    while chunk := fh.read(64 * 1024):
+                        yield chunk
+
+            return _legacy_only_iter()
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Document file unavailable",
+    )
+
+
+def build_document_streaming_response(
+    doc: VerificationDocument,
+    *,
+    cache_control: str = "private, no-store",
+    storage_backend: Optional[StorageBackend] = None,
+) -> StreamingResponse:
+    stream = open_verification_document_stream(doc, storage_backend=storage_backend)
+    safe_name = _sanitize_download_filename(doc.file_name)
+    headers = {
+        "Content-Disposition": f'inline; filename="{safe_name}"',
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
+    return StreamingResponse(stream, media_type=doc.mime_type, headers=headers)
 
 
 def parse_json_list(raw: Optional[str]) -> List[str]:

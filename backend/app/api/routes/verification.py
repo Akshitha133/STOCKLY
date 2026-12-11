@@ -1,11 +1,9 @@
 from datetime import datetime, timezone
-from pathlib import Path
 import secrets
 from typing import List
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
@@ -28,9 +26,29 @@ from app.schemas.verification import (
     VerificationReviewRequest,
     WorkspaceRegisterRequest,
 )
-from app.services.verification import analyze_and_store_document, parse_json_list
+from app.services.storage import (
+    StorageBackend,
+    StorageError,
+    get_storage_backend,
+    safe_cleanup_uploaded_objects,
+)
+from app.services.verification import (
+    analyze_and_store_document,
+    build_document_streaming_response,
+    parse_json_list,
+)
 
 router = APIRouter(tags=["Workspace & Branch Verification"])
+
+
+def _resolve_upload_storage_backend() -> StorageBackend:
+    try:
+        return get_storage_backend()
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document storage service temporarily unavailable",
+        ) from exc
 
 
 def _serialize_doc(doc: VerificationDocument) -> VerificationDocOut:
@@ -178,96 +196,109 @@ def register_owner_workspace(
             )
 
     now = datetime.now(timezone.utc)
-    owner = User(
-        username=username_clean,
-        email=email_clean,
-        full_name=payload.full_name.strip(),
-        password_hash=hash_password(payload.password),
-        role=Role.OWNER_ADMIN,
-        branch_id=None,
-        is_active=True,
-    )
-    db.add(owner)
-    db.flush()
+    storage_backend = _resolve_upload_storage_backend()
+    uploaded_keys: List[str] = []
 
-    biz = WorkspaceBusiness(
-        owner_user_id=owner.id,
-        business_name=payload.business_name.strip(),
-        trade_name=payload.trade_name.strip(),
-        registration_number=payload.registration_number.strip().upper(),
-        business_category=payload.business_category.strip(),
-        registered_address=payload.registered_address.strip(),
-        contact_phone=payload.contact_phone.strip(),
-        contact_email=email_clean,
-        challenge_code=payload.challenge_code.strip().upper(),
-        verification_status="Pending",
-        submitted_at=now,
-    )
-    db.add(biz)
-    db.flush()
-
-    owner.business_id = biz.id
-    db.flush()
-
-    analyze_and_store_document(
-        db,
-        business=biz,
-        branch=None,
-        uploaded_by_user_id=owner.id,
-        doc_type="business_proof",
-        file_name=payload.business_proof.file_name,
-        mime_type=payload.business_proof.mime_type,
-        file_base64=payload.business_proof.file_base64,
-        normalized_png_base64=payload.business_proof.normalized_png_base64,
-        challenge_code_expected=None,
-        challenge_code_confirmed=False,
-    )
-
-    for br_in in payload.branches:
-        br_id = f"br-{uuid4().hex[:8]}"
-        branch = Branch(
-            id=br_id,
-            code=br_in.code.strip().upper(),
-            name=br_in.name.strip(),
-            city=br_in.city.strip(),
-            region=br_in.region.strip(),
-            manager_name=owner.full_name,
-            sqft=10000,
-            staff_count=10,
-            status="Optimal",
-            monthly_target=br_in.monthly_target,
-            is_active=False,  # Locked until verification approval
-            business_id=biz.id,
-            street_address=br_in.street_address.strip(),
-            verification_status="Pending",
+    try:
+        owner = User(
+            username=username_clean,
+            email=email_clean,
+            full_name=payload.full_name.strip(),
+            password_hash=hash_password(payload.password),
+            role=Role.OWNER_ADMIN,
+            branch_id=None,
+            is_active=True,
         )
-        db.add(branch)
+        db.add(owner)
         db.flush()
 
-        for doc_payload in (
-            br_in.storefront_photo,
-            br_in.interior_photo,
-            br_in.address_proof,
-        ):
-            analyze_and_store_document(
-                db,
-                business=biz,
-                branch=branch,
-                uploaded_by_user_id=owner.id,
-                doc_type=doc_payload.doc_type,
-                file_name=doc_payload.file_name,
-                mime_type=doc_payload.mime_type,
-                file_base64=doc_payload.file_base64,
-                normalized_png_base64=doc_payload.normalized_png_base64,
-                challenge_code_expected=(
-                    biz.challenge_code
-                    if doc_payload.doc_type == "branch_storefront"
-                    else None
-                ),
-                challenge_code_confirmed=doc_payload.challenge_code_confirmed,
-            )
+        biz = WorkspaceBusiness(
+            owner_user_id=owner.id,
+            business_name=payload.business_name.strip(),
+            trade_name=payload.trade_name.strip(),
+            registration_number=payload.registration_number.strip().upper(),
+            business_category=payload.business_category.strip(),
+            registered_address=payload.registered_address.strip(),
+            contact_phone=payload.contact_phone.strip(),
+            contact_email=email_clean,
+            challenge_code=payload.challenge_code.strip().upper(),
+            verification_status="Pending",
+            submitted_at=now,
+        )
+        db.add(biz)
+        db.flush()
 
-    db.commit()
+        owner.business_id = biz.id
+        db.flush()
+
+        analyze_and_store_document(
+            db,
+            business=biz,
+            branch=None,
+            uploaded_by_user_id=owner.id,
+            doc_type="business_proof",
+            file_name=payload.business_proof.file_name,
+            mime_type=payload.business_proof.mime_type,
+            file_base64=payload.business_proof.file_base64,
+            normalized_png_base64=payload.business_proof.normalized_png_base64,
+            challenge_code_expected=None,
+            challenge_code_confirmed=False,
+            storage_backend=storage_backend,
+            uploaded_keys_tracker=uploaded_keys,
+        )
+
+        for br_in in payload.branches:
+            br_id = f"br-{uuid4().hex[:8]}"
+            branch = Branch(
+                id=br_id,
+                code=br_in.code.strip().upper(),
+                name=br_in.name.strip(),
+                city=br_in.city.strip(),
+                region=br_in.region.strip(),
+                manager_name=owner.full_name,
+                sqft=10000,
+                staff_count=10,
+                status="Optimal",
+                monthly_target=br_in.monthly_target,
+                is_active=False,  # Locked until verification approval
+                business_id=biz.id,
+                street_address=br_in.street_address.strip(),
+                verification_status="Pending",
+            )
+            db.add(branch)
+            db.flush()
+
+            for doc_payload in (
+                br_in.storefront_photo,
+                br_in.interior_photo,
+                br_in.address_proof,
+            ):
+                analyze_and_store_document(
+                    db,
+                    business=biz,
+                    branch=branch,
+                    uploaded_by_user_id=owner.id,
+                    doc_type=doc_payload.doc_type,
+                    file_name=doc_payload.file_name,
+                    mime_type=doc_payload.mime_type,
+                    file_base64=doc_payload.file_base64,
+                    normalized_png_base64=doc_payload.normalized_png_base64,
+                    challenge_code_expected=(
+                        biz.challenge_code
+                        if doc_payload.doc_type == "branch_storefront"
+                        else None
+                    ),
+                    challenge_code_confirmed=doc_payload.challenge_code_confirmed,
+                    storage_backend=storage_backend,
+                    uploaded_keys_tracker=uploaded_keys,
+                )
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
+        raise
+
     return _serialize_business(db, biz)
 
 
@@ -296,57 +327,70 @@ def resubmit_workspace_documents(
     if biz is None:
         raise HTTPException(status_code=404, detail="Workspace business not found")
 
-    if payload.challenge_code:
-        biz.challenge_code = payload.challenge_code.strip().upper()
+    storage_backend = _resolve_upload_storage_backend()
+    uploaded_keys: List[str] = []
 
-    if payload.business_proof:
-        analyze_and_store_document(
-            db,
-            business=biz,
-            branch=None,
-            uploaded_by_user_id=current_user.id,
-            doc_type="business_proof",
-            file_name=payload.business_proof.file_name,
-            mime_type=payload.business_proof.mime_type,
-            file_base64=payload.business_proof.file_base64,
-            normalized_png_base64=payload.business_proof.normalized_png_base64,
-            challenge_code_expected=None,
-            challenge_code_confirmed=False,
-        )
+    try:
+        if payload.challenge_code:
+            biz.challenge_code = payload.challenge_code.strip().upper()
 
-    if payload.branch_id:
-        branch = db.get(Branch, payload.branch_id)
-        if branch is None or branch.business_id != biz.id:
-            raise HTTPException(status_code=404, detail="Branch not found in your workspace")
-        for doc_payload in (
-            payload.storefront_photo,
-            payload.interior_photo,
-            payload.address_proof,
-        ):
-            if doc_payload is None:
-                continue
+        if payload.business_proof:
             analyze_and_store_document(
                 db,
                 business=biz,
-                branch=branch,
+                branch=None,
                 uploaded_by_user_id=current_user.id,
-                doc_type=doc_payload.doc_type,
-                file_name=doc_payload.file_name,
-                mime_type=doc_payload.mime_type,
-                file_base64=doc_payload.file_base64,
-                normalized_png_base64=doc_payload.normalized_png_base64,
-                challenge_code_expected=(
-                    biz.challenge_code
-                    if doc_payload.doc_type == "branch_storefront"
-                    else None
-                ),
-                challenge_code_confirmed=doc_payload.challenge_code_confirmed,
+                doc_type="business_proof",
+                file_name=payload.business_proof.file_name,
+                mime_type=payload.business_proof.mime_type,
+                file_base64=payload.business_proof.file_base64,
+                normalized_png_base64=payload.business_proof.normalized_png_base64,
+                challenge_code_expected=None,
+                challenge_code_confirmed=False,
+                storage_backend=storage_backend,
+                uploaded_keys_tracker=uploaded_keys,
             )
-        branch.verification_status = "Pending"
 
-    biz.verification_status = "Pending"
-    biz.submitted_at = datetime.now(timezone.utc)
-    db.commit()
+        if payload.branch_id:
+            branch = db.get(Branch, payload.branch_id)
+            if branch is None or branch.business_id != biz.id:
+                raise HTTPException(status_code=404, detail="Branch not found in your workspace")
+            for doc_payload in (
+                payload.storefront_photo,
+                payload.interior_photo,
+                payload.address_proof,
+            ):
+                if doc_payload is None:
+                    continue
+                analyze_and_store_document(
+                    db,
+                    business=biz,
+                    branch=branch,
+                    uploaded_by_user_id=current_user.id,
+                    doc_type=doc_payload.doc_type,
+                    file_name=doc_payload.file_name,
+                    mime_type=doc_payload.mime_type,
+                    file_base64=doc_payload.file_base64,
+                    normalized_png_base64=doc_payload.normalized_png_base64,
+                    challenge_code_expected=(
+                        biz.challenge_code
+                        if doc_payload.doc_type == "branch_storefront"
+                        else None
+                    ),
+                    challenge_code_confirmed=doc_payload.challenge_code_confirmed,
+                    storage_backend=storage_backend,
+                    uploaded_keys_tracker=uploaded_keys,
+                )
+            branch.verification_status = "Pending"
+
+        biz.verification_status = "Pending"
+        biz.submitted_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
+        raise
+
     return _serialize_business(db, biz)
 
 
@@ -377,47 +421,58 @@ def submit_additional_branch_for_verification(
         )
 
     challenge = (payload.challenge_code or biz.challenge_code).strip().upper()
-    branch = Branch(
-        id=f"br-{uuid4().hex[:8]}",
-        code=code_up,
-        name=payload.name.strip(),
-        city=payload.city.strip(),
-        region=payload.region.strip(),
-        manager_name=current_user.full_name,
-        sqft=10000,
-        staff_count=10,
-        status="Optimal",
-        monthly_target=payload.monthly_target,
-        is_active=False,
-        business_id=biz.id,
-        street_address=payload.street_address.strip(),
-        verification_status="Pending",
-    )
-    db.add(branch)
-    db.flush()
+    storage_backend = _resolve_upload_storage_backend()
+    uploaded_keys: List[str] = []
 
-    for doc_payload in (
-        payload.storefront_photo,
-        payload.interior_photo,
-        payload.address_proof,
-    ):
-        analyze_and_store_document(
-            db,
-            business=biz,
-            branch=branch,
-            uploaded_by_user_id=current_user.id,
-            doc_type=doc_payload.doc_type,
-            file_name=doc_payload.file_name,
-            mime_type=doc_payload.mime_type,
-            file_base64=doc_payload.file_base64,
-            normalized_png_base64=doc_payload.normalized_png_base64,
-            challenge_code_expected=(
-                challenge if doc_payload.doc_type == "branch_storefront" else None
-            ),
-            challenge_code_confirmed=doc_payload.challenge_code_confirmed,
+    try:
+        branch = Branch(
+            id=f"br-{uuid4().hex[:8]}",
+            code=code_up,
+            name=payload.name.strip(),
+            city=payload.city.strip(),
+            region=payload.region.strip(),
+            manager_name=current_user.full_name,
+            sqft=10000,
+            staff_count=10,
+            status="Optimal",
+            monthly_target=payload.monthly_target,
+            is_active=False,
+            business_id=biz.id,
+            street_address=payload.street_address.strip(),
+            verification_status="Pending",
         )
+        db.add(branch)
+        db.flush()
 
-    db.commit()
+        for doc_payload in (
+            payload.storefront_photo,
+            payload.interior_photo,
+            payload.address_proof,
+        ):
+            analyze_and_store_document(
+                db,
+                business=biz,
+                branch=branch,
+                uploaded_by_user_id=current_user.id,
+                doc_type=doc_payload.doc_type,
+                file_name=doc_payload.file_name,
+                mime_type=doc_payload.mime_type,
+                file_base64=doc_payload.file_base64,
+                normalized_png_base64=doc_payload.normalized_png_base64,
+                challenge_code_expected=(
+                    challenge if doc_payload.doc_type == "branch_storefront" else None
+                ),
+                challenge_code_confirmed=doc_payload.challenge_code_confirmed,
+                storage_backend=storage_backend,
+                uploaded_keys_tracker=uploaded_keys,
+            )
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
+        raise
+
     return _serialize_business(db, biz)
 
 
@@ -575,8 +630,4 @@ def download_verification_document(
             detail="Access denied: proof documents are restricted to authorized reviewers and workspace owners",
         )
 
-    fpath = Path(doc.storage_path)
-    if not fpath.is_file():
-        raise HTTPException(status_code=404, detail="Document file unavailable on disk")
-
-    return FileResponse(path=str(fpath), media_type=doc.mime_type, filename=doc.file_name)
+    return build_document_streaming_response(doc, cache_control="private, no-store")

@@ -1,5 +1,10 @@
-from fastapi import FastAPI
+from typing import Optional
+
+from fastapi import Depends, FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app.api.routes import (
     admin,
@@ -16,40 +21,64 @@ from app.api.routes import (
     transfers,
     verification,
 )
-from app.core.config import get_settings
-
-settings = get_settings()
-
-app = FastAPI(
-    title="Vantage Retail API",
-    version="1.0.0",
-    description="Multi-Branch Retail Analytics & RBAC Operations API",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from app.core.config import Settings, get_settings
+from app.db.session import get_db
 
 
-@app.get("/api/health", tags=["System"])
-def health_check() -> dict[str, str]:
-    return {"status": "ok", "environment": settings.app_env}
+def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
+    active_settings = settings_override or get_settings()
+    is_production = active_settings.app_env.strip().lower() == "production"
+
+    application = FastAPI(
+        title="Vantage Retail API",
+        version="1.0.0",
+        description="Multi-Branch Retail Analytics & RBAC Operations API",
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=active_settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.get("/api/health", tags=["System"])
+    def health_check(db: Session = Depends(get_db)):
+        try:
+            db.execute(text("SELECT 1"))
+        except Exception:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "error",
+                    "database": "unavailable",
+                    "environment": active_settings.app_env,
+                },
+            )
+        return {
+            "status": "ok",
+            "database": "ok",
+            "environment": active_settings.app_env,
+        }
+
+    application.include_router(auth.router)
+    application.include_router(branches.router)
+    application.include_router(products.router)
+    application.include_router(inventory.router)
+    application.include_router(suppliers.router)
+    application.include_router(purchase_orders.router)
+    application.include_router(analytics.router)
+    application.include_router(festivals.router)
+    application.include_router(forecasting.router)
+    application.include_router(retail.router)
+    application.include_router(transfers.router)
+    application.include_router(admin.router)
+    application.include_router(verification.router)
+    return application
 
 
-app.include_router(auth.router)
-app.include_router(branches.router)
-app.include_router(products.router)
-app.include_router(inventory.router)
-app.include_router(suppliers.router)
-app.include_router(purchase_orders.router)
-app.include_router(analytics.router)
-app.include_router(festivals.router)
-app.include_router(forecasting.router)
-app.include_router(retail.router)
-app.include_router(transfers.router)
-app.include_router(admin.router)
-app.include_router(verification.router)
+app = create_app()

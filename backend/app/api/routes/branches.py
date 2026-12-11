@@ -1,8 +1,6 @@
-from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -18,6 +16,7 @@ from app.models.entities import Branch, User, VerificationDocument
 from app.schemas import BranchCreateRequest, BranchOut
 from app.schemas.verification import BranchRankingItemOut, BranchRankingsResponse
 from app.services.analytics import query_branch_comparison, resolve_date_window
+from app.services.verification import build_document_streaming_response
 
 router = APIRouter(prefix="/api/branches", tags=["Branches"])
 
@@ -140,12 +139,13 @@ def get_verified_branch_photo(
         raise HTTPException(status_code=403, detail="Access denied")
 
     doc = db.get(VerificationDocument, branch.verified_storefront_doc_id)
-    if doc is None or doc.doc_type != "branch_storefront":
+    if (
+        doc is None
+        or doc.doc_type != "branch_storefront"
+        or (branch.business_id is not None and doc.business_id != branch.business_id)
+    ):
         raise HTTPException(status_code=404, detail="Storefront photo record missing")
-    fpath = Path(doc.storage_path)
-    if not fpath.is_file():
-        raise HTTPException(status_code=404, detail="Photo file missing")
-    return FileResponse(path=str(fpath), media_type=doc.mime_type, filename=doc.file_name)
+    return build_document_streaming_response(doc, cache_control="private, max-age=300")
 
 
 @router.get("", response_model=List[BranchOut])

@@ -1009,6 +1009,10 @@ class VerificationDocument(Base):
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(80), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_backend: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="local", server_default="local", index=True
+    )
+    storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
     sha256_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     phash_hex: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)

@@ -151,6 +151,14 @@ npm install
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token & cookie session lifetime in minutes | `480` |
 | `COOKIE_SECURE` | Set `true` in production HTTPS deployments | `false` |
 | `CORS_ORIGINS` | Comma-separated allowed frontend origins | `http://localhost:5173,http://127.0.0.1:5173` |
+| `STORAGE_BACKEND` | Upload backend (`local` for dev/tests, `supabase`, `s3`, or `r2`) | `local` |
+| `S3_ENDPOINT_URL` | Exact S3-compatible endpoint from Supabase Storage → S3 Connection panel | Exact Supabase S3 endpoint |
+| `S3_REGION` | Exact Supabase project region from project settings (never `auto`) | e.g., `ap-south-1` |
+| `S3_BUCKET_NAME` | Private Supabase bucket name | `stockly-verification` |
+| `S3_ACCESS_KEY_ID` | Supabase S3 access key ID | Secret env var |
+| `S3_SECRET_ACCESS_KEY` | Supabase S3 secret access key | Secret env var |
+| `S3_KEY_PREFIX` | Object key prefix inside bucket | `verification` |
+| `R2_*` | Optional Cloudflare R2 equivalents (`R2_ENDPOINT_URL`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_REGION`, `R2_KEY_PREFIX`) when `STORAGE_BACKEND=r2` | `R2_REGION=auto` |
 
 Optional frontend environment variable (at build time when frontend and API are on different origins):
 
@@ -194,10 +202,26 @@ npm run build
 
 ---
 
-## Production Deployment Considerations
+## Production Deployment Considerations (Vercel + Render)
 
-1. **Secrets & Environment:** Set `APP_ENV=production`, a unique high-entropy `JWT_SECRET_KEY`, and production PostgreSQL credentials via environment secrets rather than committed files.
-2. **HTTPS & Cookies:** Serve behind TLS and set `COOKIE_SECURE=true` so HTTP-only authentication cookies are only transmitted over HTTPS.
-3. **CORS & API Routing:** Restrict `CORS_ORIGINS` to your deployed frontend origin(s). Either route `/api/*` through a reverse proxy to FastAPI or build the frontend with `VITE_API_BASE_URL` pointing to your backend origin.
-4. **Database Migrations & Backups:** Run `alembic upgrade head` during deployment releases and schedule regular `pg_dump -Fc` backups in persistent off-host storage. Never run `seed_dev.py` in production.
-5. **Uploaded Verification Proofs:** Persist `backend/uploads/` (or mount durable object/volume storage) outside container ephemeral layers.
+1. **Secrets & Environment:** Set `APP_ENV=production`, a unique high-entropy `JWT_SECRET_KEY`, and Render PostgreSQL `DATABASE_URL` via environment secrets (`postgres://` and `postgresql://` URLs are normalized automatically to `postgresql+psycopg://`).
+2. **HTTPS & Same-Origin Proxy (`vercel.json`):** Replace `https://REPLACE_WITH_RENDER_BACKEND_URL.onrender.com` in [`vercel.json`](vercel.json) with your Render backend URL, leave `VITE_API_BASE_URL` unset/empty on Vercel so requests stay same-origin, and set `COOKIE_SECURE=true` on Render so `HttpOnly; SameSite=Lax; Secure` cookies work reliably across refreshes and deep links (`/((?!api(?:/|$)).*)` → `/index.html`).
+3. **CORS & Runtimes:** Restrict `CORS_ORIGINS` on Render to your deployed Vercel origin(s). Python is pinned in [`.python-version`](.python-version) / [`backend/.python-version`](backend/.python-version) (`3.13.6`) and Node `>=20.0.0` is specified in [`package.json`](package.json).
+4. **Database Migrations & Reviewer Bootstrap:** Run `alembic upgrade head` from `backend/` on Render deploy, schedule regular `pg_dump -Fc` backups in persistent off-host storage, and **never** run `seed_dev.py` in production. After initial production migrations, provision the first verification reviewer once using environment variables:
+
+```bash
+cd backend
+APP_ENV=production \
+BOOTSTRAP_REVIEWER_NAME="Platform Reviewer" \
+BOOTSTRAP_REVIEWER_EMAIL="reviewer@your-domain.com" \
+BOOTSTRAP_REVIEWER_PASSWORD="replace-with-strong-password" \
+python bootstrap_prod.py
+```
+
+5. **Uploaded Verification Proofs (Supabase Storage S3 / R2):** Keep the `stockly-verification` bucket private and configure `STORAGE_BACKEND=supabase` on Render with the exact `S3_ENDPOINT_URL`, `S3_REGION`, `S3_BUCKET_NAME`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY` values from your Supabase Storage S3 Connection panel (Cloudflare R2 remains supported via `STORAGE_BACKEND=r2` and `R2_*` variables). FastAPI streams verified files strictly through authenticated RBAC/tenant-scoped endpoints without exposing public or presigned URLs. If migrating an existing database that has local files in `backend/uploads/`, run a dry run first and then execute the idempotent SHA-256-verified backfill (preserving local files):
+
+```bash
+cd backend
+python migrate_local_uploads_to_r2.py
+STORAGE_BACKEND=supabase python migrate_local_uploads_to_r2.py --execute
+```

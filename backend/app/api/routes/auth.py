@@ -10,7 +10,7 @@ from app.api.deps import (
     extract_token_from_request,
     get_current_user,
 )
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.security import (
     create_access_token,
     decode_access_token,
@@ -23,6 +23,17 @@ from app.models.entities import User, UserSession
 from app.schemas import LoginRequest, LoginResponse, UserProfileOut
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+
+
+def _auth_cookie_attributes(settings: Settings) -> dict[str, object]:
+    """Shared cookie security attributes for login set_cookie and logout delete_cookie."""
+    return {
+        "key": settings.cookie_name,
+        "httponly": True,
+        "samesite": "lax",
+        "secure": settings.cookie_secure,
+        "path": "/",
+    }
 
 
 @router.post("/login", response_model=LoginResponse)
@@ -84,13 +95,9 @@ def login(
 
     settings = get_settings()
     response.set_cookie(
-        key=settings.cookie_name,
         value=token,
-        httponly=True,
-        samesite="lax",
-        secure=settings.cookie_secure,
         max_age=settings.access_token_expire_minutes * 60,
-        path="/",
+        **_auth_cookie_attributes(settings),
     )
 
     return LoginResponse(
@@ -121,12 +128,7 @@ def logout(
         except jwt.PyJWTError:
             pass
 
-    response.delete_cookie(
-        key=settings.cookie_name,
-        path="/",
-        httponly=True,
-        samesite="lax",
-    )
+    response.delete_cookie(**_auth_cookie_attributes(settings))
     return {"message": "Signed out successfully"}
 
 
