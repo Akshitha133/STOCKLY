@@ -547,9 +547,7 @@ def test_vercel_rewrites_and_runtime_pinning() -> None:
     rewrites = vercel_cfg["rewrites"]
     assert len(rewrites) == 2
     assert rewrites[0]["source"] == "/api/:path*"
-    assert "REPLACE_WITH_RENDER_BACKEND_URL" in rewrites[0]["destination"]
-    assert rewrites[0]["destination"].startswith("https://")
-    assert rewrites[0]["destination"].endswith("/api/:path*")
+    assert rewrites[0]["destination"] == "https://stockly-u2me.onrender.com/api/:path*"
 
     spa_source = rewrites[1]["source"]
     assert rewrites[1]["destination"] == "/index.html"

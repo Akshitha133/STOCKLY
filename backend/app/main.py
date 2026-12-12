@@ -1,3 +1,5 @@
+import logging
+import sys
 from typing import Optional
 
 from fastapi import Depends, FastAPI, status
@@ -25,7 +27,22 @@ from app.core.config import Settings, get_settings
 from app.db.session import get_db
 
 
+def _configure_app_logging() -> None:
+    """Ensure app.* INFO/WARNING/ERROR logs and tracebacks reach container stderr under Uvicorn."""
+    app_logger = logging.getLogger("app")
+    app_logger.disabled = False
+    app_logger.setLevel(logging.INFO)
+    if not app_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        app_logger.addHandler(handler)
+
+
 def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
+    _configure_app_logging()
     active_settings = settings_override or get_settings()
     is_production = active_settings.app_env.strip().lower() == "production"
 

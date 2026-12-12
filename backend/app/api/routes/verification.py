@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
+import logging
 import secrets
-from typing import List
+from typing import List, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -39,16 +40,40 @@ from app.services.verification import (
 )
 
 router = APIRouter(tags=["Workspace & Branch Verification"])
+logger = logging.getLogger(__name__)
 
 
-def _resolve_upload_storage_backend() -> StorageBackend:
+def _resolve_upload_storage_backend(*, operation: str = "verification_upload") -> StorageBackend:
     try:
         return get_storage_backend()
     except StorageError as exc:
+        logger.exception(
+            "Storage backend resolution failed operation=%s error_type=%s",
+            operation,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Document storage service temporarily unavailable",
         ) from exc
+
+
+def _log_upload_transaction_abort(
+    *,
+    operation: str,
+    exc: Exception,
+    uploaded_keys: List[str],
+    business_id: Optional[int] = None,
+) -> None:
+    if isinstance(exc, HTTPException) and exc.status_code < 500:
+        return
+    logger.exception(
+        "Verification transaction aborted operation=%s business_id=%s uploaded_objects=%d error_type=%s",
+        operation,
+        business_id,
+        len(uploaded_keys),
+        type(exc).__name__,
+    )
 
 
 def _serialize_doc(doc: VerificationDocument) -> VerificationDocOut:
@@ -196,7 +221,7 @@ def register_owner_workspace(
             )
 
     now = datetime.now(timezone.utc)
-    storage_backend = _resolve_upload_storage_backend()
+    storage_backend = _resolve_upload_storage_backend(operation="register_workspace")
     uploaded_keys: List[str] = []
 
     try:
@@ -294,7 +319,12 @@ def register_owner_workspace(
                 )
 
         db.commit()
-    except Exception:
+    except Exception as exc:
+        _log_upload_transaction_abort(
+            operation="register_workspace",
+            exc=exc,
+            uploaded_keys=uploaded_keys,
+        )
         db.rollback()
         safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
         raise
@@ -327,7 +357,7 @@ def resubmit_workspace_documents(
     if biz is None:
         raise HTTPException(status_code=404, detail="Workspace business not found")
 
-    storage_backend = _resolve_upload_storage_backend()
+    storage_backend = _resolve_upload_storage_backend(operation="resubmit_workspace_documents")
     uploaded_keys: List[str] = []
 
     try:
@@ -386,7 +416,13 @@ def resubmit_workspace_documents(
         biz.verification_status = "Pending"
         biz.submitted_at = datetime.now(timezone.utc)
         db.commit()
-    except Exception:
+    except Exception as exc:
+        _log_upload_transaction_abort(
+            operation="resubmit_workspace_documents",
+            exc=exc,
+            uploaded_keys=uploaded_keys,
+            business_id=biz.id,
+        )
         db.rollback()
         safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
         raise
@@ -421,7 +457,7 @@ def submit_additional_branch_for_verification(
         )
 
     challenge = (payload.challenge_code or biz.challenge_code).strip().upper()
-    storage_backend = _resolve_upload_storage_backend()
+    storage_backend = _resolve_upload_storage_backend(operation="submit_additional_branch")
     uploaded_keys: List[str] = []
 
     try:
@@ -468,7 +504,13 @@ def submit_additional_branch_for_verification(
             )
 
         db.commit()
-    except Exception:
+    except Exception as exc:
+        _log_upload_transaction_abort(
+            operation="submit_additional_branch",
+            exc=exc,
+            uploaded_keys=uploaded_keys,
+            business_id=biz.id,
+        )
         db.rollback()
         safe_cleanup_uploaded_objects(storage_backend, uploaded_keys)
         raise

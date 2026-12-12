@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import re
 from typing import Any, BinaryIO, Dict, Iterable, Iterator, Optional, Protocol
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import boto3
@@ -198,41 +199,109 @@ class R2StorageBackend:
         client: Optional[Any] = None,
     ) -> None:
         normalized_backend = (backend_name or "r2").strip().lower()
+        endpoint_clean = (endpoint_url or "").strip()
+        bucket_clean = (bucket_name or "").strip()
+        access_key_clean = (access_key_id or "").strip()
+        secret_key_clean = (secret_access_key or "").strip()
         region_clean = (region_name or "").strip()
 
         if not all(
             [
-                endpoint_url.strip(),
-                bucket_name.strip(),
-                access_key_id.strip(),
-                secret_access_key.strip(),
+                endpoint_clean,
+                bucket_clean,
+                access_key_clean,
+                secret_key_clean,
                 region_clean,
             ]
         ):
+            logger.error(
+                "Object storage configuration incomplete backend=%s has_endpoint=%s has_bucket=%s has_access_key=%s has_secret_key=%s has_region=%s",
+                normalized_backend,
+                bool(endpoint_clean),
+                bool(bucket_clean),
+                bool(access_key_clean),
+                bool(secret_key_clean),
+                bool(region_clean),
+            )
             raise StorageConfigurationError(
                 "Object storage requires endpoint URL, region, bucket name, and access credentials."
             )
 
         if normalized_backend == "supabase" and region_clean.lower() == "auto":
+            logger.error(
+                "Invalid Supabase Storage region configuration backend=%s region=auto",
+                normalized_backend,
+            )
             raise StorageConfigurationError(
                 "Supabase Storage requires an explicit project region; 'auto' is not allowed."
             )
 
+        parsed_endpoint = urlparse(endpoint_clean)
+        if parsed_endpoint.scheme not in {"http", "https"} or not parsed_endpoint.netloc:
+            logger.error(
+                "Malformed object storage endpoint URL backend=%s scheme=%s",
+                normalized_backend,
+                parsed_endpoint.scheme or "missing",
+            )
+            raise StorageConfigurationError("Invalid object storage endpoint URL.")
+
         self.backend_name = normalized_backend
-        self.bucket_name = bucket_name.strip()
-        self._client = client or boto3.client(
-            "s3",
-            endpoint_url=endpoint_url.strip(),
-            aws_access_key_id=access_key_id.strip(),
-            aws_secret_access_key=secret_access_key.strip(),
-            region_name=region_clean,
-            config=BotocoreConfig(
-                signature_version="s3v4",
-                s3={"addressing_style": "path"},
-                connect_timeout=max(1, int(connect_timeout_seconds)),
-                read_timeout=max(1, int(read_timeout_seconds)),
-                retries={"max_attempts": max(0, int(max_retries)) + 1, "mode": "standard"},
-            ),
+        self.bucket_name = bucket_clean
+        if client is not None:
+            self._client = client
+        else:
+            try:
+                self._client = boto3.client(
+                    "s3",
+                    endpoint_url=endpoint_clean,
+                    aws_access_key_id=access_key_clean,
+                    aws_secret_access_key=secret_key_clean,
+                    region_name=region_clean,
+                    config=BotocoreConfig(
+                        signature_version="s3v4",
+                        s3={"addressing_style": "path"},
+                        request_checksum_calculation="when_required",
+                        response_checksum_validation="when_required",
+                        connect_timeout=max(1, int(connect_timeout_seconds)),
+                        read_timeout=max(1, int(read_timeout_seconds)),
+                        retries={"max_attempts": max(0, int(max_retries)) + 1, "mode": "standard"},
+                    ),
+                )
+            except (ValueError, BotoCoreError) as exc:
+                logger.exception(
+                    "Failed to initialize S3 storage client backend=%s error_type=%s",
+                    normalized_backend,
+                    type(exc).__name__,
+                )
+                raise StorageConfigurationError("Invalid object storage client configuration.") from exc
+
+    @staticmethod
+    def _extract_error_details(exc: BaseException) -> tuple[str, Optional[str], Optional[int]]:
+        error_type = type(exc).__name__
+        if not isinstance(exc, ClientError) or not hasattr(exc, "response"):
+            return error_type, None, None
+        err = exc.response.get("Error", {}) or {}
+        code = str(err.get("Code", "")).strip() or None
+        status_code = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        return error_type, code, status_code
+
+    def _log_operation_failure(
+        self,
+        *,
+        operation: str,
+        key: str,
+        exc: BaseException,
+    ) -> None:
+        error_type, s3_code, http_status = self._extract_error_details(exc)
+        logger.exception(
+            "Object storage operation failed backend=%s operation=%s bucket=%s key=%s error_type=%s s3_code=%s http_status=%s",
+            self.backend_name,
+            operation,
+            self.bucket_name,
+            key,
+            error_type,
+            s3_code or "none",
+            http_status if http_status is not None else "none",
         )
 
     @staticmethod
@@ -270,7 +339,7 @@ class R2StorageBackend:
                 Metadata=merged_meta,
             )
         except (ClientError, BotoCoreError, OSError) as exc:
-            logger.warning("R2 put_object failed for bucket '%s' key '%s'", self.bucket_name, clean_key)
+            self._log_operation_failure(operation="put_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable during upload") from exc
 
         etag_raw = str(resp.get("ETag", "")).strip().strip('"') or None
@@ -290,10 +359,10 @@ class R2StorageBackend:
         except ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError("Document file unavailable") from exc
-            logger.warning("R2 get_object failed for bucket '%s' key '%s'", self.bucket_name, clean_key)
+            self._log_operation_failure(operation="get_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable during retrieval") from exc
         except (BotoCoreError, OSError, KeyError) as exc:
-            logger.warning("R2 get_object transport failure for key '%s'", clean_key)
+            self._log_operation_failure(operation="get_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable during retrieval") from exc
 
         def _iter() -> Iterator[bytes]:
@@ -317,10 +386,10 @@ class R2StorageBackend:
         except ClientError as exc:
             if self._is_not_found(exc):
                 raise StorageObjectNotFoundError("Document file unavailable") from exc
-            logger.warning("R2 head_object failed for key '%s'", clean_key)
+            self._log_operation_failure(operation="head_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable") from exc
         except (BotoCoreError, OSError) as exc:
-            logger.warning("R2 head_object transport failure for key '%s'", clean_key)
+            self._log_operation_failure(operation="head_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable") from exc
 
         meta = resp.get("Metadata") or {}
@@ -337,7 +406,7 @@ class R2StorageBackend:
         try:
             self._client.delete_object(Bucket=self.bucket_name, Key=clean_key)
         except (ClientError, BotoCoreError, OSError) as exc:
-            logger.warning("R2 delete_object failed for key '%s'", clean_key)
+            self._log_operation_failure(operation="delete_object", key=clean_key, exc=exc)
             raise StorageUnavailableError("Object storage service unavailable during deletion") from exc
 
 
@@ -391,9 +460,10 @@ def safe_cleanup_uploaded_objects(
     for key in keys:
         try:
             backend.delete_object(key)
-        except Exception:
-            logger.warning(
-                "Compensating storage cleanup failed for backend '%s' key '%s'",
+        except Exception as exc:
+            logger.exception(
+                "Compensating storage cleanup failed backend=%s key=%s error_type=%s",
                 backend.backend_name,
                 key,
+                type(exc).__name__,
             )

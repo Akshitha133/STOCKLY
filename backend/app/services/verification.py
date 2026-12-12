@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -31,6 +32,7 @@ ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
 ALLOWED_PROOF_MIMES = ALLOWED_IMAGE_MIMES | {"application/pdf"}
 MAX_FILE_BYTES = 8 * 1024 * 1024  # 8 MB limit
 PERCEPTUAL_HAMMING_THRESHOLD = 10
+logger = logging.getLogger(__name__)
 
 
 def _decode_base64_payload(data: str) -> bytes:
@@ -473,17 +475,17 @@ def analyze_and_store_document(
 
     # Save file safely via configured storage backend (local, Supabase S3, or Cloudflare R2)
     settings = get_settings()
-    backend = storage_backend or get_storage_backend(settings_override=settings)
-    key_prefix = settings.resolve_object_key_prefix(backend.backend_name)
-    object_key = build_verification_object_key(
-        business_id=business.id,
-        branch_id=branch.id if branch else None,
-        doc_type=doc_type,
-        extension=magic,
-        key_prefix=key_prefix,
-    )
-    mime_clean = mime_type.lower()[:80]
     try:
+        backend = storage_backend or get_storage_backend(settings_override=settings)
+        key_prefix = settings.resolve_object_key_prefix(backend.backend_name)
+        object_key = build_verification_object_key(
+            business_id=business.id,
+            branch_id=branch.id if branch else None,
+            doc_type=doc_type,
+            extension=magic,
+            key_prefix=key_prefix,
+        )
+        mime_clean = mime_type.lower()[:80]
         stored = backend.put_bytes(
             object_key,
             raw,
@@ -491,6 +493,13 @@ def analyze_and_store_document(
             metadata={"doc_type": doc_type, "business_id": str(business.id)},
         )
     except StorageError as exc:
+        logger.exception(
+            "Verification document upload failed business_id=%s branch_id=%s doc_type=%s error_type=%s",
+            business.id,
+            branch.id if branch else None,
+            doc_type,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Document storage service temporarily unavailable",
@@ -553,6 +562,13 @@ def open_verification_document_stream(
     try:
         backend = storage_backend or get_storage_backend(backend_name=backend_name)
     except StorageError as exc:
+        logger.exception(
+            "Storage backend resolution failed during document stream doc_id=%s business_id=%s backend=%s error_type=%s",
+            doc.id,
+            doc.business_id,
+            backend_name,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Document storage service temporarily unavailable",
@@ -578,6 +594,13 @@ def open_verification_document_stream(
                 detail="Document file unavailable",
             ) from exc
         except StorageError as exc:
+            logger.exception(
+                "Document stream failed doc_id=%s business_id=%s backend=%s error_type=%s",
+                doc.id,
+                doc.business_id,
+                backend_name,
+                type(exc).__name__,
+            )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Document storage service temporarily unavailable",

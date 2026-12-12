@@ -2,6 +2,7 @@ import base64
 from datetime import timezone
 import hashlib
 from io import BytesIO
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -1624,6 +1625,319 @@ def test_supabase_upload_streaming_rollback_and_backfill(
             assert migrated_row.storage_backend == "supabase"
             assert migrated_row.storage_key.startswith("supa-verif/")
             assert (tmp_path / local_key).read_bytes() == local_bytes
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_db] = prev_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+        engine.dispose()
+
+
+def test_supabase_put_object_disables_aws_chunked_checksum_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = R2StorageBackend(
+        endpoint_url="https://projref123.storage.supabase.co/storage/v1/s3",
+        bucket_name="stockly-verification",
+        access_key_id="SUPA_ACCESS_KEY_ID",
+        secret_access_key="SUPA_SECRET_ACCESS_KEY",
+        region_name="ap-south-1",
+        backend_name="supabase",
+    )
+
+    cfg = backend._client._client_config
+    assert cfg.signature_version == "s3v4"
+    assert cfg.s3 == {"addressing_style": "path"}
+    assert cfg.request_checksum_calculation == "when_required"
+    assert cfg.response_checksum_validation == "when_required"
+
+    captured_requests: list[dict[str, Any]] = []
+
+    class _AbortAfterInspect(Exception):
+        pass
+
+    def _inspect_prepared_request(request, **_kwargs):
+        captured_requests.append(
+            {
+                "url": request.url,
+                "headers": {
+                    str(k): (v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v))
+                    for k, v in request.headers.items()
+                },
+            }
+        )
+        raise _AbortAfterInspect("stop before network")
+
+    backend._client.meta.events.register("before-send.s3.PutObject", _inspect_prepared_request)
+    payload = _make_png_bytes(360, 240, seed_shift=4)
+    monkeypatch.setattr(backend, "_log_operation_failure", lambda **_kw: None)
+
+    with pytest.raises(_AbortAfterInspect):
+        backend.put_bytes(
+            "verification/biz-1/br-1/branch_storefront/sample.png",
+            payload,
+            content_type="image/png",
+            metadata={"doc_type": "branch_storefront", "business_id": "1"},
+        )
+
+    assert len(captured_requests) == 1
+    headers = {k.lower(): v for k, v in captured_requests[0]["headers"].items()}
+    assert headers.get("content-length") == str(len(payload))
+    assert headers.get("content-encoding") != "aws-chunked"
+    assert headers.get("transfer-encoding") != "chunked"
+    assert "x-amz-trailer" not in headers
+    assert "x-amz-decoded-content-length" not in headers
+    assert headers.get("x-amz-content-sha256") == hashlib.sha256(payload).hexdigest()
+
+
+def test_storage_configuration_failures_and_app_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app_logger = logging.getLogger("app")
+    assert any(isinstance(h, logging.StreamHandler) for h in app_logger.handlers)
+    assert app_logger.level <= logging.INFO
+
+    secret_token = "SECRET_S3_KEY_DO_NOT_LOG_987654"
+    access_token = "ACCESS_KEY_ID_DO_NOT_LOG_123456"
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        # Malformed endpoint URL (missing scheme) must raise StorageConfigurationError, not ValueError/500
+        with pytest.raises(StorageConfigurationError):
+            R2StorageBackend(
+                endpoint_url="projref.storage.supabase.co/storage/v1/s3",
+                bucket_name="stockly-verification",
+                access_key_id=access_token,
+                secret_access_key=secret_token,
+                region_name="ap-south-1",
+                backend_name="supabase",
+            )
+
+        # Incomplete credentials must raise StorageConfigurationError
+        with pytest.raises(StorageConfigurationError):
+            get_storage_backend(
+                settings_override=Settings(
+                    app_env="production",
+                    database_url="sqlite:///:memory:",
+                    jwt_secret_key=secrets.token_hex(32),
+                    storage_backend="supabase",
+                    s3_endpoint_url="https://projref.storage.supabase.co/storage/v1/s3",
+                    s3_bucket_name="stockly-verification",
+                    s3_access_key_id=access_token,
+                    s3_secret_access_key="",
+                    s3_region="ap-south-1",
+                )
+            )
+
+    joined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Malformed object storage endpoint URL" in joined_logs
+    assert "Object storage configuration incomplete" in joined_logs
+    assert secret_token not in caplog.text
+    assert access_token not in caplog.text
+
+
+def test_registration_storage_upload_failure_rollback_cleanup_and_safe_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine, SessionFactory = _make_sqlite_session_factory()
+
+    def _override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    access_id = "SUPA_ACCESS_SECRET_TOKEN_111"
+    secret_key = "SUPA_SECRET_ACCESS_TOKEN_999"
+    account_password = f"StrongPass!{secrets.token_hex(6)}"
+    sf_bytes = _make_png_bytes(360, 240, seed_shift=5)
+    int_bytes = _make_png_bytes(360, 240, seed_shift=15)
+    addr_bytes = _make_png_bytes(360, 240, seed_shift=25)
+    biz_bytes = _make_png_bytes(360, 240, seed_shift=35)
+    biz_b64 = base64.b64encode(biz_bytes).decode("ascii")
+
+    class _PartialFailS3Client(_FakeS3Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self.call_num = 0
+
+        def put_object(self, **kwargs):
+            self.call_num += 1
+            if self.call_num == 2:
+                self.put_calls.append(kwargs["Key"])
+                raise ClientError(
+                    {
+                        "Error": {
+                            "Code": "InvalidRequest",
+                            "Message": "Unsupported aws-chunked transfer encoding",
+                        },
+                        "ResponseMetadata": {"HTTPStatusCode": 400},
+                    },
+                    "PutObject",
+                )
+            return super().put_object(**kwargs)
+
+    partial_client = _PartialFailS3Client()
+    supa_backend = R2StorageBackend(
+        endpoint_url="https://projref.storage.supabase.co/storage/v1/s3",
+        bucket_name="stockly-verification",
+        access_key_id=access_id,
+        secret_access_key=secret_key,
+        region_name="ap-south-1",
+        backend_name="supabase",
+        client=partial_client,
+    )
+    supa_settings = Settings(
+        app_env="production",
+        database_url="sqlite:///:memory:",
+        jwt_secret_key=secrets.token_hex(32),
+        storage_backend="supabase",
+        s3_endpoint_url="https://projref.storage.supabase.co/storage/v1/s3",
+        s3_region="ap-south-1",
+        s3_bucket_name="stockly-verification",
+        s3_access_key_id=access_id,
+        s3_secret_access_key=secret_key,
+        s3_key_prefix="verification",
+    )
+
+    monkeypatch.setattr("app.api.routes.verification.get_storage_backend", lambda *a, **kw: supa_backend)
+    monkeypatch.setattr("app.services.verification.get_storage_backend", lambda *a, **kw: supa_backend)
+    monkeypatch.setattr("app.services.verification.get_settings", lambda: supa_settings)
+
+    payload = {
+        "full_name": "Rollback Safe Owner",
+        "username": "rollback.safe.owner",
+        "email": "rollback.safe@example.com",
+        "password": account_password,
+        "business_name": "Rollback Retail Ltd",
+        "trade_name": "Rollback Mart",
+        "registration_number": "CIN-RB-503",
+        "business_category": "Retail",
+        "registered_address": "10 Road, Mumbai",
+        "contact_phone": "+91 98200 11223",
+        "challenge_code": "AP-4321",
+        "business_proof": {
+            "doc_type": "business_proof",
+            "file_name": "biz.png",
+            "mime_type": "image/png",
+            "file_base64": biz_b64,
+        },
+        "branches": [
+            {
+                "code": "RB-503",
+                "name": "Rollback Branch",
+                "city": "Mumbai",
+                "region": "West",
+                "street_address": "10 Road, Mumbai",
+                "monthly_target": 1000000,
+                "storefront_photo": {
+                    "doc_type": "branch_storefront",
+                    "file_name": "front.png",
+                    "mime_type": "image/png",
+                    "file_base64": base64.b64encode(sf_bytes).decode("ascii"),
+                    "challenge_code_confirmed": True,
+                },
+                "interior_photo": {
+                    "doc_type": "branch_interior",
+                    "file_name": "inside.png",
+                    "mime_type": "image/png",
+                    "file_base64": base64.b64encode(int_bytes).decode("ascii"),
+                },
+                "address_proof": {
+                    "doc_type": "branch_address_proof",
+                    "file_name": "lease.png",
+                    "mime_type": "image/png",
+                    "file_base64": base64.b64encode(addr_bytes).decode("ascii"),
+                },
+            }
+        ],
+    }
+
+    prev_override = app.dependency_overrides.get(get_db)
+    try:
+        app.dependency_overrides[get_db] = _override_db
+        with TestClient(app) as client:
+            with caplog.at_level(logging.INFO, logger="app"):
+                # 1. Second document upload fails -> HTTP 503, DB rolled back, first object deleted, safe logs emitted
+                resp = client.post("/api/auth/register-workspace", json=payload)
+                assert resp.status_code == 503
+                assert resp.json() == {"detail": "Document storage service temporarily unavailable"}
+
+            # Confirm compensating delete removed the first uploaded object
+            assert len(partial_client.put_calls) == 2
+            assert len(partial_client.delete_calls) == 1
+            assert partial_client.delete_calls[0] == partial_client.put_calls[0]
+            assert len(partial_client.objects) == 0
+
+            # Confirm zero orphaned database records
+            with SessionFactory() as db:
+                assert db.scalar(select(func.count(User.id))) == 0
+                assert db.scalar(select(func.count(WorkspaceBusiness.id))) == 0
+                assert db.scalar(select(func.count(Branch.id))) == 0
+                assert db.scalar(select(func.count(VerificationDocument.id))) == 0
+
+            # Confirm structured logs include traceback & S3 code/status without secrets or doc payloads
+            full_log_text = caplog.text + "\n" + "\n".join(r.exc_text or "" for r in caplog.records)
+            assert "Object storage operation failed" in full_log_text
+            assert "error_type=ClientError" in full_log_text
+            assert "s3_code=InvalidRequest" in full_log_text
+            assert "http_status=400" in full_log_text
+            assert "Verification document upload failed" in full_log_text
+            assert "Verification transaction aborted" in full_log_text
+            assert "Traceback (most recent call last)" in full_log_text
+            assert access_id not in full_log_text
+            assert secret_key not in full_log_text
+            assert account_password not in full_log_text
+            assert biz_b64[:40] not in full_log_text
+
+            # 2. Malformed endpoint configuration on registration -> sanitized 503 + structured config log
+            caplog.clear()
+            bad_endpoint_settings = Settings(
+                app_env="production",
+                database_url="sqlite:///:memory:",
+                jwt_secret_key=secrets.token_hex(32),
+                storage_backend="supabase",
+                s3_endpoint_url="not-a-valid-url",
+                s3_region="ap-south-1",
+                s3_bucket_name="stockly-verification",
+                s3_access_key_id=access_id,
+                s3_secret_access_key=secret_key,
+            )
+            monkeypatch.setattr(
+                "app.api.routes.verification.get_storage_backend",
+                lambda *a, **kw: get_storage_backend(settings_override=bad_endpoint_settings),
+            )
+            with caplog.at_level(logging.INFO, logger="app"):
+                cfg_resp = client.post("/api/auth/register-workspace", json=payload)
+                assert cfg_resp.status_code == 503
+                assert cfg_resp.json() == {"detail": "Document storage service temporarily unavailable"}
+
+            assert "Malformed object storage endpoint URL" in caplog.text
+            assert "Storage backend resolution failed" in caplog.text
+            assert access_id not in caplog.text
+            assert secret_key not in caplog.text
+            assert account_password not in caplog.text
+            assert biz_b64[:40] not in caplog.text
+
+            # 3. Cleanup failure after mid-registration upload failure logs error safely without masking HTTP 503
+            caplog.clear()
+            partial_client.call_num = 0
+            partial_client.put_calls.clear()
+            partial_client.delete_calls.clear()
+            partial_client.objects.clear()
+            partial_client.fail_on_delete = EndpointConnectionError(endpoint_url="https://projref.storage.supabase.co/storage/v1/s3")
+            monkeypatch.setattr("app.api.routes.verification.get_storage_backend", lambda *a, **kw: supa_backend)
+            with caplog.at_level(logging.INFO, logger="app"):
+                cleanup_fail_resp = client.post("/api/auth/register-workspace", json=payload)
+                assert cleanup_fail_resp.status_code == 503
+                assert cleanup_fail_resp.json() == {"detail": "Document storage service temporarily unavailable"}
+
+            assert "Compensating storage cleanup failed" in caplog.text
+            assert access_id not in caplog.text
+            assert secret_key not in caplog.text
+            assert account_password not in caplog.text
+            assert biz_b64[:40] not in caplog.text
     finally:
         if prev_override is not None:
             app.dependency_overrides[get_db] = prev_override
